@@ -49,7 +49,7 @@ src/app/api/webhook      Webhook の受け口（署名を確かめる）
 ```
 
 見た目の部品は [@tooon-inc/ui](https://github.com/Tooon-Inc/tooon-ui) です。
-サーバー用の SDK `@tooon-inc/connect-sdk` は公開の準備中で、公開したら `src/lib/tooon.ts` を置き換えられます。
+Tooon API は SDK [@tooon-inc/connect-sdk](https://www.npmjs.com/package/@tooon-inc/connect-sdk) で呼んでいます（`src/lib/api.ts`）。書き込みには「なぜ変えたか」を添えていて、Tooon の変更の記録に残ります。
 
 ## 今できないこと
 

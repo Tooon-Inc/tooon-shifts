@@ -30,7 +30,7 @@ Scopes: `partners:read` `partners:write` `invoice_requests:read` `invoice_reques
 - Keep the key on the server; never put it in a `NEXT_PUBLIC_` variable.
 - No time clock and no employee payroll: this is for contract staff.
 
-UI parts come from [@tooon-inc/ui](https://github.com/Tooon-Inc/tooon-ui). The server SDK `@tooon-inc/connect-sdk` is not published yet.
+UI parts come from [@tooon-inc/ui](https://github.com/Tooon-Inc/tooon-ui). Tooon API calls go through the SDK [@tooon-inc/connect-sdk](https://www.npmjs.com/package/@tooon-inc/connect-sdk) (`src/lib/api.ts`). Every write carries a reason, which Tooon keeps in its change history.
 
 ## License
 

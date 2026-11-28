@@ -1,18 +1,17 @@
 import "server-only";
 
+import { call, listAll } from "./api";
 import { demoClient } from "./demo";
 import { parseShiftRows, SHIFT_COLUMNS, SHIFT_TABLE_TITLE } from "./shift-table";
 import type {
   InvoiceRequest,
-  List,
   Partner,
   PartnerOrder,
   Shift,
   ShiftTable,
 } from "./types";
 
-// Tooon API を呼ぶところ。サーバーだけで動き、キーはブラウザーに出ません。
-// SDK（@tooon-inc/connect-sdk）を公開したら、ここを SDK に置き換えられます。
+// このアプリが Tooon にすること。呼び出しは ./api.ts（@tooon-inc/connect-sdk）を通ります。
 
 export type NewPartner = {
   externalRef?: string;
@@ -82,183 +81,113 @@ export type TooonClient = {
   markWorked(table: ShiftTable, rowId: string, hours: number, reason?: string): Promise<void>;
 };
 
-export class TooonApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string | undefined,
-    message: string,
-    readonly requestId?: string,
-  ) {
-    super(message);
-  }
-}
-
-type CallOptions = {
-  body?: unknown;
-  query?: Record<string, string | undefined>;
-  // 同じ操作を送り直しても1回分になる
-  idempotencyKey?: string;
-  // なぜ変えたか。Tooonの変更の記録に残り、Webhookでも届く
-  reason?: string;
-  raw?: boolean;
-};
-
-const baseUrl = () => (process.env.TOOON_BASE_URL || "https://tooon.app").replace(/\/+$/, "");
-
-async function call<T>(method: "GET" | "POST" | "PATCH", path: string, opts: CallOptions = {}): Promise<T> {
-  const key = process.env.TOOON_API_KEY;
-  if (!key) {
-    throw new TooonApiError(0, "missing_key", "TOOON_API_KEY がありません。.env を見てください（見本データで動かすなら npm run demo）。");
-  }
-  const url = new URL(`${baseUrl()}/api${path}`);
-  for (const [name, value] of Object.entries(opts.query ?? {})) {
-    if (value !== undefined) url.searchParams.set(name, value);
-  }
-  const headers: Record<string, string> = { Authorization: `Bearer ${key}` };
-  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  if (opts.idempotencyKey) headers["Idempotency-Key"] = opts.idempotencyKey;
-  if (opts.reason) headers["Tooon-Change-Reason"] = encodeURIComponent(opts.reason);
-
-  for (let attempt = 0; ; attempt += 1) {
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-      cache: "no-store",
-    });
-    // 1分に60回まで。429 は Retry-After のぶん待って、2回まで送り直す
-    if (res.status === 429 && attempt < 2) {
-      const wait = Number(res.headers.get("retry-after") ?? "3");
-      await new Promise((resolve) => setTimeout(resolve, wait * 1000));
-      continue;
-    }
-    if (opts.raw && res.ok) return (await res.arrayBuffer()) as T;
-    const json = (await res.json().catch(() => null)) as
-      | { data?: unknown; nextCursor?: string | null; error?: { code?: string; message?: string; requestId?: string } }
-      | null;
-    if (!res.ok) {
-      throw new TooonApiError(
-        res.status,
-        json?.error?.code,
-        json?.error?.message ?? `Tooon API ${res.status}`,
-        json?.error?.requestId,
-      );
-    }
-    return (json && "nextCursor" in json ? { data: json.data, nextCursor: json.nextCursor } : json?.data) as T;
-  }
-}
-
-async function listAll<T>(path: string): Promise<T[]> {
-  const rows: T[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await call<List<T>>("GET", path, { query: { cursor, limit: "100" } });
-    rows.push(...page.data);
-    cursor = page.nextCursor ?? undefined;
-  } while (cursor);
-  return rows;
-}
-
 const liveClient: TooonClient = {
   mode: "live",
-  listPartners: () => listAll<Partner>("/v1/partners"),
-  getPartner: (id) => call("GET", `/v1/partners/${encodeURIComponent(id)}`),
-  createPartner: (input) =>
-    call("POST", "/v1/partners", {
-      body: input,
-      idempotencyKey: input.externalRef ? `partner-${input.externalRef}` : undefined,
-    }),
-  getPartnerOrder: (id) => call("GET", `/v1/partner-orders/${encodeURIComponent(id)}`),
-  createPartnerOrder: (input, reason) =>
-    call("POST", "/v1/partner-orders", {
-      body: input,
-      reason,
-      idempotencyKey: input.externalRef ? `order-${input.externalRef}` : undefined,
-    }),
-  listInvoiceRequests: () => listAll<InvoiceRequest>("/v1/partner-invoice-requests"),
-  getInvoiceRequest: (id) => call("GET", `/v1/partner-invoice-requests/${encodeURIComponent(id)}`),
-  createInvoiceRequest: (input, reason) =>
-    call("POST", "/v1/partner-invoice-requests", {
-      body: input,
-      reason,
-    }),
+  listPartners: () =>
+    listAll<Partner>((cursor) => call("listPartners", { query: { cursor, limit: 100 } })),
+  getPartner: async (id) => (await call("getPartner", { path: { id } })).data as unknown as Partner,
+  createPartner: async (input) =>
+    (
+      await call("createPartner", { body: input }, {
+        idempotencyKey: input.externalRef ? `partner-${input.externalRef}` : undefined,
+      })
+    ).data as unknown as Partner,
+  getPartnerOrder: async (id) =>
+    (await call("getPartnerOrder", { path: { id } })).data as unknown as PartnerOrder,
+  createPartnerOrder: async (input, reason) =>
+    (
+      await call("createPartnerOrder", { body: input }, {
+        reason,
+        idempotencyKey: input.externalRef ? `order-${input.externalRef}` : undefined,
+      })
+    ).data as unknown as PartnerOrder,
+  listInvoiceRequests: () =>
+    listAll<InvoiceRequest>((cursor) => call("listPartnerInvoiceRequests", { query: { cursor, limit: 100 } })),
+  getInvoiceRequest: async (id) =>
+    (await call("getPartnerInvoiceRequest", { path: { id } })).data as unknown as InvoiceRequest,
+  createInvoiceRequest: async (input, reason) =>
+    (await call("createPartnerInvoiceRequest", { body: input }, { reason })).data as unknown as InvoiceRequest,
   // delivery: none … Tooonからはメールを送らない。このアプリの画面でスタッフに見せる
-  sendInvoiceRequest: (id) =>
-    call("POST", `/v1/partner-invoice-requests/${encodeURIComponent(id)}/send`, {
-      body: { delivery: "none" },
-    }),
-  submitInvoiceRequest: (id, name, reason) =>
-    call("POST", `/v1/partner-invoice-requests/${encodeURIComponent(id)}/submit`, {
-      body: { submittedBy: { name } },
-      reason,
-    }),
-  getInvoiceRequestPdf: (id) =>
-    call("GET", `/v1/partner-invoice-requests/${encodeURIComponent(id)}/pdf`, { raw: true }),
+  sendInvoiceRequest: async (id) =>
+    (await call("sendPartnerInvoiceRequest", { path: { id }, body: { delivery: "none" } }))
+      .data as unknown as InvoiceRequest,
+  submitInvoiceRequest: async (id, name, reason) =>
+    (await call("submitPartnerInvoiceRequest", { path: { id }, body: { submittedBy: { name } } }, { reason }))
+      .data as unknown as InvoiceRequest,
+  getInvoiceRequestPdf: async (id) => {
+    const pdf = await call("getPartnerInvoiceRequestPdf", { path: { id } });
+    return (pdf.data as Blob).arrayBuffer();
+  },
 
   // シフト表は Tooon の表（データベース）に置く。Tooon の画面からも見られ、直せる
   async findShiftTable() {
-    const pages = await call<List<{ pageId: string; title: string; pageKind: string }>>("GET", "/v1/pages", {
-      query: { query: SHIFT_TABLE_TITLE },
-    });
+    const pages = await call("listPages", { query: { query: SHIFT_TABLE_TITLE } });
     for (const page of pages.data.filter((p) => p.title === SHIFT_TABLE_TITLE)) {
-      const detail = await call<{ database?: { databaseId?: string } }>("GET", `/v1/pages/${page.pageId}`, {
-        query: { rowLimit: "1" },
-      });
-      if (detail.database?.databaseId) return { databaseId: detail.database.databaseId, pageId: page.pageId };
+      const detail = await call("getPage", { path: { id: page.pageId }, query: { rowLimit: 1 } });
+      const databaseId = (detail.data as { database?: { databaseId?: string } | null }).database?.databaseId;
+      if (databaseId) return { databaseId, pageId: page.pageId };
     }
     return null;
   },
   async createShiftTable() {
-    const created = await call<{ id: string; pageId: string }>("POST", "/v1/databases", {
-      body: { title: SHIFT_TABLE_TITLE, scope: "WORKSPACE", properties: SHIFT_COLUMNS },
-      reason: "シフト管理アプリのシフト表をつくる",
-    });
-    return { databaseId: created.id, pageId: created.pageId };
+    const created = await call(
+      "createDatabase",
+      { body: { title: SHIFT_TABLE_TITLE, scope: "WORKSPACE", properties: [...SHIFT_COLUMNS] } },
+      { reason: "シフト管理アプリのシフト表をつくる" },
+    );
+    const { id, pageId } = created.data as { id: string; pageId: string };
+    return { databaseId: id, pageId };
   },
   async listShifts(table) {
     const rows: unknown[] = [];
     let properties: unknown[] = [];
     let after: string | undefined;
     do {
-      const page = await call<{ database?: { properties?: unknown[]; rows?: unknown[]; nextRowId?: string | null } }>(
-        "GET",
-        `/v1/pages/${table.pageId}`,
-        { query: { rowLimit: "50", afterRowId: after } },
-      );
-      properties = page.database?.properties ?? properties;
-      rows.push(...(page.database?.rows ?? []));
-      after = page.database?.nextRowId ?? undefined;
+      const page = await call("getPage", { path: { id: table.pageId }, query: { rowLimit: 50, afterRowId: after } });
+      const database = (page.data as {
+        database?: { properties?: unknown[]; rows?: unknown[]; nextRowId?: string | null } | null;
+      }).database;
+      properties = database?.properties ?? properties;
+      rows.push(...(database?.rows ?? []));
+      after = database?.nextRowId ?? undefined;
     } while (after);
     return parseShiftRows(properties, rows);
   },
   async addShifts(table, shifts, reason) {
     // 1回に20行まで
     for (let i = 0; i < shifts.length; i += 20) {
-      await call("POST", `/v1/databases/${table.databaseId}/rows`, {
-        body: {
-          rows: shifts.slice(i, i + 20).map((s) => ({
-            title: s.staffName,
-            values: {
-              日付: s.date,
-              時間帯: s.time ?? null,
-              時間: s.hours,
-              現場: s.site ?? null,
-              スタッフID: s.staffId,
-              出勤: false,
-            },
-          })),
+      await call(
+        "createDatabaseRows",
+        {
+          path: { id: table.databaseId },
+          body: {
+            rows: shifts.slice(i, i + 20).map((s) => ({
+              title: s.staffName,
+              values: {
+                日付: s.date,
+                時間帯: s.time ?? null,
+                時間: s.hours,
+                現場: s.site ?? null,
+                スタッフID: s.staffId,
+                出勤: false,
+              },
+            })),
+          },
         },
-        reason,
-      });
+        { reason },
+      );
     }
   },
   async markWorked(table, rowId, hours, reason) {
-    await call("PATCH", `/v1/databases/${table.databaseId}/rows/${rowId}`, {
-      body: { values: { 出勤: true, 時間: hours } },
-      reason,
-    });
+    await call(
+      "updateDatabaseRow",
+      { path: { id: table.databaseId, rowId }, body: { values: { 出勤: true, 時間: hours } } },
+      { reason },
+    );
   },
 };
+
+export { TooonApiError } from "./api";
 
 export const tooon = (): TooonClient =>
   process.env.TOOON_DEMO === "1" ? demoClient : liveClient;
